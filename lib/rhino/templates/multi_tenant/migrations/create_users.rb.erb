@@ -6,10 +6,16 @@ class CreateUsers < ActiveRecord::Migration[8.0]
       t.string :name, null: false
       t.string :email, null: false
       t.string :password_digest, null: false
+      # The token POST /api/auth/login returns.
+      t.string :api_token
+      # Used by POST /api/auth/password/recover and /password/reset.
+      t.string :reset_password_token
+      t.datetime :reset_password_sent_at
 
       t.timestamps
     end
 
     add_index :users, :email, unique: true
+    add_index :users, :api_token, unique: true
   end
 end

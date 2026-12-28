@@ -17,6 +17,14 @@ RSpec.describe Rhino::Commands::InstallCommand do
 
   after do
     FileUtils.remove_entry(tmp_dir)
+    Rhino.reset_configuration!
+  end
+
+  # Run the generated initializer and return the configuration it produces.
+  def load_generated_config
+    Rhino.reset_configuration!
+    eval(File.read(File.join(tmp_dir, "config/initializers/rhino.rb"), encoding: "UTF-8"))
+    Rhino.config
   end
 
   # ------------------------------------------------------------------
@@ -34,6 +42,12 @@ RSpec.describe Rhino::Commands::InstallCommand do
       expect(content).to include("Rhino.configure")
       expect(content).to include("Models")
       expect(content).to include("Multi-tenant")
+    end
+
+    it "writes the chosen test framework" do
+      command.send(:publish_config, "minitest")
+
+      expect(load_generated_config.test_framework).to eq("minitest")
     end
 
     it "creates parent directories if they don't exist" do
@@ -118,13 +132,31 @@ RSpec.describe Rhino::Commands::InstallCommand do
       end
     end
 
-    it "generates timestamped filenames" do
+    it "generates distinct 14-digit versions, the only format Rails accepts, in dependency order" do
+      command.send(:create_multi_tenant_migrations)
+      command.send(:create_audit_trail_migration)
+
+      files = Dir.glob(File.join(tmp_dir, "db/migrate/*.rb")).map { |f| File.basename(f, ".rb") }.sort
+      expect(files).to all(match(/\A\d{14}_[a-z]/))
+
+      versions = files.map { |f| f[/\A\d+/] }
+      expect(versions.uniq).to eq(versions)
+      # Real points in time, not digits that merely look like one.
+      versions.each { |v| expect(Time.strptime("#{v} UTC", "%Y%m%d%H%M%S %Z").utc.strftime("%Y%m%d%H%M%S")).to eq(v) }
+
+      expect(files.map { |f| f.sub(/\A\d+_/, "") }).to eq(
+        %w[create_users create_organizations create_roles create_user_roles create_org_role_permissions create_audit_logs]
+      )
+    end
+
+    it "gives users the columns the auth endpoints read and write" do
       command.send(:create_multi_tenant_migrations)
 
-      Dir.glob(File.join(tmp_dir, "db/migrate/*.rb")).each do |f|
-        basename = File.basename(f)
-        expect(basename).to match(/\A\d{16}_/)
-      end
+      content = File.read(Dir.glob(File.join(tmp_dir, "db/migrate/*_create_users.rb")).first)
+      expect(content).to include("t.string :api_token")
+      expect(content).to include("t.string :reset_password_token")
+      expect(content).to include("t.datetime :reset_password_sent_at")
+      expect(content).to include("add_index :users, :api_token, unique: true")
     end
   end
 
@@ -150,6 +182,43 @@ RSpec.describe Rhino::Commands::InstallCommand do
       expect(user_content).to include("Rhino::HasPermissions")
       expect(user_content).to include("has_secure_password")
       expect(user_content).to include("has_many :user_roles")
+    end
+
+    it "generates an Organization the update endpoint can validate" do
+      command.send(:create_multi_tenant_models, %w[admin])
+
+      stub_const("ApplicationRecord", ActiveRecord::Base)
+      sandbox = Module.new
+      stub_const("GeneratedOrganization", sandbox)
+      sandbox.module_eval(File.read(File.join(tmp_dir, "app/models/organization.rb")))
+      sandbox::Organization.table_name = "organizations"
+
+      result = sandbox::Organization.new.validate_for_action({ "name" => "Acme" }, permitted_fields: ["*"])
+      expect(result[:validated]).to include("name" => "Acme")
+    end
+
+    it "generates a User that issues login tokens and never serializes its secrets" do
+      command.send(:create_multi_tenant_models, %w[admin])
+
+      # Evaluate the generated class under another name, on the spec's users table.
+      code = File.read(File.join(tmp_dir, "app/models/user.rb"))
+      stub_const("ApplicationRecord", ActiveRecord::Base)
+      sandbox = Module.new
+      stub_const("GeneratedScaffold", sandbox)
+      sandbox.module_eval(code)
+      user_class = sandbox::User
+      user_class.table_name = "users"
+
+      user = user_class.create!(name: "Ann", email: "ann-#{SecureRandom.hex(4)}@example.com", password: "secret-123")
+      expect(user.api_token).to be_present
+      expect { user.regenerate_api_token }.to(change { user.reload.api_token })
+
+      user.reset_password_token = "reset"
+      expect(user.as_json.keys).to include("name", "email")
+      expect(user.as_json.keys).not_to include("password_digest", "api_token", "reset_password_token", "reset_password_sent_at")
+      expect(user.as_json(only: %w[name api_token])).to eq("name" => "Ann")
+    ensure
+      user_class&.where(name: "Ann")&.delete_all
     end
 
     it "passes roles to the Role model template" do
@@ -188,6 +257,32 @@ RSpec.describe Rhino::Commands::InstallCommand do
         path = File.join(tmp_dir, "app/policies/#{policy}.rb")
         expect(File.exist?(path)).to be true
         expect(File.read(path)).not_to be_empty
+      end
+    end
+
+    it "RolePolicy keeps reads on the permission checks and denies every write, even to '*'" do
+      command.send(:create_policies)
+      sandbox = Module.new
+      stub_const("GeneratedPolicies", sandbox)
+      sandbox.module_eval(File.read(File.join(tmp_dir, "app/policies/role_policy.rb")))
+      policy_class = sandbox::RolePolicy
+      policy_class.resource_slug = "roles"
+
+      holder = lambda do |*granted|
+        Struct.new(:granted) do
+          def has_permission?(permission, _organization = nil)
+            granted.include?("*") || granted.include?(permission)
+          end
+        end.new(granted)
+      end
+
+      expect(policy_class.new(holder.call, nil).index?).to be false
+      expect(policy_class.new(holder.call("roles.index"), nil).index?).to be true
+      expect(policy_class.new(holder.call("roles.show"), nil).show?).to be true
+
+      admin = policy_class.new(holder.call("*"), nil)
+      %i[create? update? destroy? delete? restore? force_delete?].each do |action|
+        expect(admin.public_send(action)).to be(false), action.to_s
       end
     end
 
@@ -233,6 +328,69 @@ RSpec.describe Rhino::Commands::InstallCommand do
       expect(content).to include("Administrator role with full access")
       expect(content).to include("Editor role with create, read, and update access")
       expect(content).to include("Viewer role with read-only access")
+    end
+  end
+
+  describe "#update_seeds_file" do
+    let(:seeds_path) { File.join(tmp_dir, "db/seeds.rb") }
+
+    before { FileUtils.mkdir_p(File.join(tmp_dir, "db")) }
+
+    it "loads the generated seeders, roles first, and keeps what is there" do
+      File.write(seeds_path, "puts 'mine'")
+
+      command.send(:update_seeds_file)
+
+      content = File.read(seeds_path)
+      expect(content).to start_with("puts 'mine'\n")
+      expect(content.index("seeds/role_seeder.rb")).to be < content.index("seeds/organization_seeder.rb")
+      expect { RubyVM::InstructionSequence.compile(content) }.not_to raise_error
+    end
+
+    it "creates the file when missing and does not repeat itself" do
+      2.times { command.send(:update_seeds_file) }
+
+      expect(File.read(seeds_path).scan("load Rails.root").length).to eq(2)
+    end
+  end
+
+  # ------------------------------------------------------------------
+  # run_post_install_steps
+  # ------------------------------------------------------------------
+
+  describe "#run_post_install_steps" do
+    before { allow(command).to receive(:yes?).and_return(true) }
+
+    it "reports a failed migration as failed and does not go on to seed" do
+      allow(command).to receive(:system).with("bin/rails", "db:migrate", any_args).and_return(false)
+
+      expect(command).to receive(:say).with(/✗ Running migrations failed/, :red)
+      expect(command).not_to receive(:say).with(/✓/, anything)
+      expect(command).not_to receive(:system).with("bin/rails", "db:seed", any_args)
+
+      expect(command.send(:run_post_install_steps, %w[multi_tenant])).to be false
+    end
+
+    it "treats a command that could not start as failed" do
+      allow(command).to receive(:system).and_return(nil)
+
+      expect(command.send(:run_post_install_steps, %w[audit_trail])).to be false
+    end
+
+    it "migrates, seeds and reports success" do
+      expect(command).to receive(:system).with("bin/rails", "db:migrate", any_args).ordered.and_return(true)
+      expect(command).to receive(:system).with("bin/rails", "db:seed", any_args).ordered.and_return(true)
+      expect(command).to receive(:say).with(/✓ Running migrations/, :green)
+      expect(command).to receive(:say).with(/✓ Seeding database/, :green)
+
+      expect(command.send(:run_post_install_steps, %w[multi_tenant])).to be true
+    end
+
+    it "is fine when the user answers no" do
+      allow(command).to receive(:yes?).and_return(false)
+      expect(command).not_to receive(:system)
+
+      expect(command.send(:run_post_install_steps, %w[multi_tenant])).to be true
     end
   end
 
@@ -310,6 +468,26 @@ RSpec.describe Rhino::Commands::InstallCommand do
       expect(content).to include("Rhino::Middleware::ResolveOrganizationFromRoute")
     end
 
+    it "really configures the tenant group and the chosen column" do
+      command.send(:update_config, "slug")
+
+      config = load_generated_config
+      expect(config.route_groups.keys).to eq([:tenant])
+      expect(config.route_groups[:tenant]).to include(
+        prefix: ":organization", middleware: [Rhino::Middleware::ResolveOrganizationFromRoute]
+      )
+      expect(config.multi_tenant).to eq(organization_identifier_column: "slug")
+    end
+
+    it "keeps the groups an app already has, and can change the column again" do
+      command.send(:update_config, "slug")
+      command.send(:update_config, "uuid")
+
+      content = File.read(File.join(tmp_dir, "config/initializers/rhino.rb"), encoding: "UTF-8")
+      expect(content.scan(/^\s*config\.route_group :tenant/).length).to eq(1)
+      expect(load_generated_config.multi_tenant).to eq(organization_identifier_column: "uuid")
+    end
+
     it "uses the config block variable, not a different name" do
       command.send(:update_config, "slug")
 
@@ -345,6 +523,17 @@ RSpec.describe Rhino::Commands::InstallCommand do
       # The generated config must eval without raising NameError
       Rhino.reset_configuration!
       expect { eval(content) }.not_to raise_error
+    end
+  end
+
+  describe "#enable_default_route_group" do
+    it "serves every model from one group when there are no organizations" do
+      command.send(:publish_config, "rspec")
+      2.times { command.send(:enable_default_route_group) }
+
+      config = load_generated_config
+      expect(config.route_groups.keys).to eq([:default])
+      expect(config.route_groups[:default]).to include(prefix: "", models: :all)
     end
   end
 
@@ -410,6 +599,40 @@ RSpec.describe Rhino::Commands::InstallCommand do
       expect(content).to include("Rhino Blueprint")
       expect(content).to include("Quick Start")
       expect(content).to include("Valid Column Types")
+    end
+  end
+
+  # ------------------------------------------------------------------
+  # install_ai_skill
+  # ------------------------------------------------------------------
+
+  describe "#install_ai_skill" do
+    let(:installer) { instance_double(Rhino::Commands::SkillInstaller) }
+
+    before { allow(Rhino::Commands::SkillInstaller).to receive(:new).and_return(installer) }
+
+    it "installs the skill for the chosen tools" do
+      allow(command).to receive(:multi_select).and_return(["claude"])
+      expect(installer).to receive(:install).with(tmp_root, ["claude"]).and_return([".claude/skills/rhino"])
+
+      command.send(:install_ai_skill)
+
+      expect(command).to have_received(:say).with(/installed in \.claude\/skills\/rhino/, :green)
+    end
+
+    it "downloads nothing when no tool is chosen" do
+      allow(command).to receive(:multi_select).and_return([])
+      expect(installer).not_to receive(:install)
+
+      command.send(:install_ai_skill)
+    end
+
+    it "does not fail the wizard when the download fails" do
+      allow(command).to receive(:multi_select).and_return(["claude"])
+      allow(installer).to receive(:install).and_raise(SocketError, "no network")
+
+      expect { command.send(:install_ai_skill) }.not_to raise_error
+      expect(command).to have_received(:say).with(/Could not download the Rhino skill: no network/, :yellow)
     end
   end
 end

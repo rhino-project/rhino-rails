@@ -22,6 +22,12 @@ require "rhino/routing/domain_constraint"
 require "rhino/routing/route_group_validator"
 require "rhino/middleware/resolve_organization_from_route"
 require "rails"
+# Holds the current user, organization and route group for the request. A gem's
+# own dependencies are not loaded by Bundler.require, and without it the
+# organization scope does not filter. Must come after "rails": only then does
+# request_store also load the middleware that empties the store between requests.
+require "request_store"
+require "request_store/railtie"
 require "rhino/engine"
 
 module Rhino

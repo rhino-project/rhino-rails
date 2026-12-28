@@ -1,6 +1,33 @@
 # frozen_string_literal: true
 
+# Policy for the Role model.
+#
+# Reading roles follows the normal permission checks ('roles.index',
+# 'roles.show').
+#
+# Writing them through the API is always denied, even for a role that holds
+# '*'. The roles table is shared by every organization, so an administrator of
+# one organization would otherwise rename or delete the roles of all the
+# others. Manage roles in a seeder or a migration.
 class RolePolicy < Rhino::ResourcePolicy
-  # Roles are managed by admins only.
-  # Override methods as needed.
+  def create?
+    false
+  end
+
+  def update?
+    false
+  end
+
+  def destroy?
+    false
+  end
+  alias_method :delete?, :destroy?
+
+  def restore?
+    false
+  end
+
+  def force_delete?
+    false
+  end
 end

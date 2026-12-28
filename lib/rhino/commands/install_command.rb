@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "rhino/commands/base_command"
+require "rhino/commands/skill_installer"
 
 module Rhino
   module Commands
@@ -44,13 +45,20 @@ module Rhino
           task("Creating blueprint directory") { create_blueprint_directory }
         end
 
+        if features.include?("publish") && !features.include?("multi_tenant")
+          task("Enabling the default route group") { enable_default_route_group }
+        end
+
         if features.include?("multi_tenant")
           task("Creating migrations") { create_multi_tenant_migrations }
           task("Creating models") { create_multi_tenant_models(roles) }
           task("Creating factories") { create_factories }
           task("Creating policies") { create_policies }
           task("Updating config") { update_config(identifier_column) }
-          task("Creating seeders") { create_seeders(roles) }
+          task("Creating seeders") do
+            create_seeders(roles)
+            update_seeds_file
+          end
         end
 
         if features.include?("audit_trail")
@@ -58,12 +66,17 @@ module Rhino
         end
 
         say ""
-        run_post_install_steps(features)
+        database_ready = run_post_install_steps(features)
 
         install_ai_skill
 
         say ""
-        say "Rhino installed successfully!", :green
+        if database_ready
+          say "Rhino installed successfully!", :green
+        else
+          say "The files are installed, but the database is not ready.", :red
+          say "Fix the error above, then run: bin/rails db:migrate db:seed"
+        end
         say ""
 
         print_next_steps(features)
@@ -82,7 +95,7 @@ module Rhino
         FileUtils.mkdir_p(File.dirname(dest_path))
 
         content = File.read(template_path)
-        content = content.gsub('test_framework: "rspec"', "test_framework: \"#{test_framework}\"")
+        content = content.sub("# config.test_framework = 'rspec'", "config.test_framework = '#{test_framework}'")
         File.write(dest_path, content)
       end
 
@@ -99,25 +112,29 @@ module Rhino
       # ----------------------------------------------------------------
 
       def create_multi_tenant_migrations
-        timestamp = Time.current.strftime("%Y%m%d%H%M%S")
         migrations_path = Rails.root.join("db/migrate")
         FileUtils.mkdir_p(migrations_path)
 
         templates_dir = File.expand_path("../../templates/multi_tenant/migrations", __FILE__)
 
-        {
-          "create_users" => "#{timestamp}00",
-          "create_organizations" => "#{timestamp}01",
-          "create_roles" => "#{timestamp}02",
-          "create_user_roles" => "#{timestamp}03",
-          "create_org_role_permissions" => "#{timestamp}04"
-        }.each do |name, ts|
+        # In dependency order: each one gets a later version than the previous.
+        %w[create_users create_organizations create_roles create_user_roles create_org_role_permissions].each do |name|
           template = File.join(templates_dir, "#{name}.rb.erb")
           next unless File.exist?(template)
 
           content = ERB.new(File.read(template), trim_mode: "-").result(binding)
-          File.write(migrations_path.join("#{ts}_#{name}.rb"), content)
+          File.write(migrations_path.join("#{next_migration_version}_#{name}.rb"), content)
         end
+      end
+
+      # A free 14-digit version, the only format Rails accepts. Several
+      # migrations are written within one second, so it moves forward past the
+      # versions already taken.
+      def next_migration_version
+        taken = Dir.glob(Rails.root.join("db/migrate/*.rb")).map { |file| File.basename(file)[/\A\d+/] }
+        time = Time.now.utc
+        time += 1 while taken.include?(time.strftime("%Y%m%d%H%M%S"))
+        time.strftime("%Y%m%d%H%M%S")
       end
 
       def create_multi_tenant_models(roles)
@@ -171,10 +188,15 @@ module Rhino
 
         content = File.read(config_path)
 
-        # Update organization_identifier_column
+        # Set the organization identifier column, replacing the commented
+        # example of a new config or the value of an existing one.
+        content = content.sub(
+          /^  # config\.multi_tenant = \{\n.*?^  # \}\n/m,
+          "  config.multi_tenant = {\n    organization_identifier_column: \"id\"\n  }\n"
+        )
         content = content.gsub(
-          'organization_identifier_column: "id"',
-          "organization_identifier_column: \"#{identifier_column}\""
+          /^(?!\s*#)(.*organization_identifier_column: )["'][^"']*["']/,
+          "\\1\"#{identifier_column}\""
         )
 
         # Add organization and role models
@@ -185,15 +207,40 @@ module Rhino
           )
         end
 
-        # Add tenant route group
-        unless content.include?("config.route_group :tenant")
-          content = content.gsub(
-            "# config.route_group :default",
-            "config.route_group :tenant, prefix: \":organization\", middleware: [Rhino::Middleware::ResolveOrganizationFromRoute], models: :all\n  # config.route_group :default"
-          )
-        end
+        content = enable_route_group(
+          content, :tenant,
+          'config.route_group :tenant, prefix: ":organization", ' \
+          "middleware: [Rhino::Middleware::ResolveOrganizationFromRoute], models: :all"
+        )
 
         File.write(config_path, content)
+      end
+
+      # Without organizations, one group serves every registered model.
+      def enable_default_route_group
+        config_path = Rails.root.join("config/initializers/rhino.rb")
+        return unless File.exist?(config_path)
+
+        content = File.read(config_path)
+        return if content.match?(/^\s*config\.route_group :/)
+
+        File.write(
+          config_path,
+          enable_route_group(content, :default, "config.route_group :default, prefix: '', middleware: [], models: :all")
+        )
+      end
+
+      # Put +line+ in place of the commented default group that closes the route
+      # groups section. The same text also appears earlier, among the examples,
+      # so only the last one counts. A group that is already active is kept.
+      def enable_route_group(content, name, line)
+        return content if content.match?(/^\s*config\.route_group :#{name}\b/)
+
+        placeholder = "# config.route_group :default, prefix: '', middleware: [], models: :all"
+        position = content.rindex(placeholder)
+        return content.sub(/^end\s*\z/, "  #{line}\nend\n") unless position
+
+        content.dup.tap { |updated| updated[position, placeholder.length] = line }
       end
 
       def create_seeders(roles)
@@ -215,12 +262,26 @@ module Rhino
         end
       end
 
+      # `rails db:seed` only runs db/seeds.rb, so it has to load the seeders.
+      def update_seeds_file
+        seeds_path = Rails.root.join("db/seeds.rb")
+        content = File.exist?(seeds_path) ? File.read(seeds_path) : ""
+
+        missing = %w[role_seeder organization_seeder].reject { |name| content.include?("seeds/#{name}") }
+        return if missing.empty?
+
+        content += "\n" unless content.empty? || content.end_with?("\n")
+        content += "\n# Rhino: roles and the first organization\n"
+        content += missing.map { |name| "load Rails.root.join(\"db/seeds/#{name}.rb\")\n" }.join
+
+        File.write(seeds_path, content)
+      end
+
       # ----------------------------------------------------------------
       # Audit trail
       # ----------------------------------------------------------------
 
       def create_audit_trail_migration
-        timestamp = Time.current.strftime("%Y%m%d%H%M%S")
         migrations_path = Rails.root.join("db/migrate")
         FileUtils.mkdir_p(migrations_path)
 
@@ -231,7 +292,7 @@ module Rhino
         template = File.expand_path("../../templates/audit_trail/create_audit_logs.rb.erb", __FILE__)
         if File.exist?(template)
           content = ERB.new(File.read(template), trim_mode: "-").result(binding)
-          File.write(migrations_path.join("#{timestamp}_create_audit_logs.rb"), content)
+          File.write(migrations_path.join("#{next_migration_version}_create_audit_logs.rb"), content)
         end
       end
 
@@ -239,20 +300,27 @@ module Rhino
       # Post-install
       # ----------------------------------------------------------------
 
+      # Returns false when a database step was asked for and failed.
       def run_post_install_steps(features)
         has_migrations = features.include?("multi_tenant") || features.include?("audit_trail")
 
-        if has_migrations
-          if yes?("Would you like to run migrations now?")
-            task("Running migrations") { system("rails db:migrate") }
-          end
+        if has_migrations && yes?("Would you like to run migrations now?")
+          return false unless run_rails("Running migrations", "db:migrate")
         end
 
-        if features.include?("multi_tenant")
-          if yes?("Would you like to seed the database?")
-            task("Seeding database") { system("rails db:seed") }
-          end
+        if features.include?("multi_tenant") && yes?("Would you like to seed the database?")
+          return false unless run_rails("Seeding database", "db:seed")
         end
+
+        true
+      end
+
+      # Run a rails command and report how it really ended.
+      def run_rails(description, command)
+        say "  → #{description}...", :cyan
+        succeeded = system("bin/rails", command, chdir: Rails.root.to_s) == true
+        say(succeeded ? "  ✓ #{description}" : "  ✗ #{description} failed", succeeded ? :green : :red)
+        succeeded
       end
 
       def print_next_steps(features)
@@ -268,8 +336,9 @@ module Rhino
         end
 
         if features.include?("multi_tenant")
-          say "  #{step}. Add Rhino::HasPermissions concern to your User model:"
-          say "     include Rhino::HasPermissions"
+          say "  #{step}. Create your first user, with a role in an organization (UserRole)"
+          say "     and what that role may do there (OrgRolePermission)."
+          say "     The generated User model already includes Rhino::HasPermissions."
           step += 1
         end
 
@@ -352,57 +421,21 @@ module Rhino
       def install_ai_skill
         say ""
 
-        ai_tools = multi_select("Install Rhino AI Skill for which tools? (select none to skip)") do |menu|
+        tools = multi_select("Install the Rhino AI skill for which tools? (select none to skip)") do |menu|
           menu.default 1
-          menu.choice "Claude Code (.claude/skills/rhino/)", "claude"
-          menu.choice "Cursor (.cursor/rules/rhino/)", "cursor"
-          menu.choice "AI Directory (.ai/skills/rhino/)", "ai"
+          menu.choice "Claude Code (.claude/skills/rhino)", "claude"
+          menu.choice "Cursor, Codex and others (.agents/skills/rhino)", "agents"
         end
 
-        return if ai_tools.empty?
+        return if tools.empty?
 
-        url = "https://rhino-project.github.io/rhino-docs/skills/rails/SKILL.md"
+        directories = SkillInstaller.new.install(Rails.root, tools)
 
-        destinations = {
-          "claude" => ".claude/skills/rhino/SKILL.md",
-          "cursor" => ".cursor/rules/rhino/SKILL.md",
-          "ai" => ".ai/skills/rhino/SKILL.md"
-        }
-
-        # Download once
-        require "net/http"
-        require "uri"
-
-        uri = URI.parse(url)
-        response = Net::HTTP.get_response(uri)
-
-        # Follow redirect if needed
-        if response.is_a?(Net::HTTPRedirection)
-          uri = URI.parse(response["location"])
-          response = Net::HTTP.get_response(uri)
-        end
-
-        unless response.is_a?(Net::HTTPSuccess)
-          say "  Could not download skill file. You can manually download it from:", :yellow
-          say "  #{url}"
-          return
-        end
-
-        content = response.body
-
-        ai_tools.each do |tool|
-          dest_file = Rails.root.join(destinations[tool])
-
-          task("Installing skill for #{tool}") do
-            FileUtils.mkdir_p(File.dirname(dest_file))
-            File.write(dest_file, content)
-          end
-        end
-
-        say "  AI Skill installed successfully.", :green
+        say "  Rhino skill installed in #{directories.join(' and ')}.", :green
+        say "  Open your AI assistant here and type /rhino (in Codex, $rhino)."
       rescue StandardError => e
-        say "  Could not download skill file (#{e.message}). You can manually download it from:", :yellow
-        say "  #{url}"
+        say "  Could not download the Rhino skill: #{e.message}", :yellow
+        say "  Everything else is installed. Get the skill at https://rhino-project.org"
       end
     end
   end
