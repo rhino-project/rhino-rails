@@ -6,18 +6,6 @@ require "rhino/commands/invitation_link_command"
 # Make OrganizationInvitation available at top level (command references it without module)
 ::OrganizationInvitation = Rhino::OrganizationInvitation unless defined?(::OrganizationInvitation)
 
-# Fix callback ordering: generate_token runs before_create (after validation),
-# but validates :token, presence: true fails without it. Add before_validation hook.
-Rhino::OrganizationInvitation.class_eval do
-  before_validation :ensure_token_for_create, on: :create
-
-  private
-
-  def ensure_token_for_create
-    self.token ||= SecureRandom.hex(32)
-  end
-end
-
 RSpec.describe Rhino::Commands::InvitationLinkCommand do
   let(:command) { described_class.new }
   let(:output) { [] }
@@ -58,7 +46,7 @@ RSpec.describe Rhino::Commands::InvitationLinkCommand do
   # ------------------------------------------------------------------
 
   describe "when no pending invitation exists" do
-    it "returns error and suggests --create flag" do
+    it "returns error and shows how to create one" do
       org # create org
 
       allow(command).to receive(:options).and_return({ role: nil, create: false })
@@ -66,7 +54,7 @@ RSpec.describe Rhino::Commands::InvitationLinkCommand do
 
       combined = output.join("\n")
       expect(combined).to include("No pending invitation")
-      expect(combined).to include("--create")
+      expect(combined).to include("invitation:link[", ",ROLE]")
     end
   end
 

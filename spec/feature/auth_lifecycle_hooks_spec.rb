@@ -4,19 +4,6 @@ require "spec_helper"
 require "rhino/controllers/auth_controller"
 require "ostruct"
 
-# Ensure invitation tokens exist before validation (same shim as authentication_spec).
-unless Rhino::OrganizationInvitation.instance_methods.include?(:ensure_token_for_hooks_test)
-  Rhino::OrganizationInvitation.class_eval do
-    before_validation :ensure_token_for_hooks_test, on: :create
-
-    private
-
-    def ensure_token_for_hooks_test
-      self.token ||= SecureRandom.hex(32)
-    end
-  end
-end
-
 # A recording hooks class: captures every event + context, and may be told to
 # reject a specific event.
 class RecordingAuthHooks < Rhino::AuthHooks

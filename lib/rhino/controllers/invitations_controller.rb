@@ -12,12 +12,20 @@ module Rhino
   class InvitationsController < ActionController::API
     include Pundit::Authorization
 
+    # What a response shows of the person who sent the invitation. An allow
+    # list, so that no password digest or token of theirs is ever included.
+    INVITER_ATTRIBUTES = %w[id name email].freeze
+
+    rescue_from Pundit::NotAuthorizedError do |_exception|
+      render json: { message: "This action is unauthorized." }, status: :forbidden
+    end
+
     before_action :authenticate_user!, except: [:accept]
     before_action :set_organization, except: [:accept]
 
     # GET /api/{org}/invitations
     def index
-      authorize OrganizationInvitation, :index?, policy_class: InvitationPolicy
+      authorize organization_invitation, :index?, policy_class: InvitationPolicy
 
       status = params[:status] || "all"
 
@@ -41,11 +49,15 @@ module Rhino
 
     # POST /api/{org}/invitations
     def create
-      authorize OrganizationInvitation, :create?, policy_class: InvitationPolicy
+      authorize organization_invitation, :create?, policy_class: InvitationPolicy
 
       errors = {}
       errors[:email] = ["The email field is required."] if params[:email].blank?
-      errors[:role_id] = ["The role_id field is required."] if params[:role_id].blank?
+      if params[:role_id].blank?
+        errors[:role_id] = ["The role_id field is required."]
+      elsif (role_class = "Role".safe_constantize) && !role_class.exists?(id: params[:role_id])
+        errors[:role_id] = ["The selected role_id is invalid."]
+      end
 
       unless errors.empty?
         return render json: { errors: errors }, status: :unprocessable_entity
@@ -115,7 +127,7 @@ module Rhino
       # Send notification email
       send_invitation_email(invitation)
 
-      render json: invitation.as_json(include: { organization: {}, role: {}, inviter: {} }), status: :created
+      render json: invitation.as_json(include: { organization: {}, role: {}, inviter: { only: inviter_attributes } }), status: :created
     end
 
     # POST /api/{org}/invitations/:id/resend
@@ -139,7 +151,7 @@ module Rhino
 
       render json: {
         message: "Invitation resent successfully",
-        invitation: invitation.as_json(include: { organization: {}, role: {}, inviter: {} })
+        invitation: invitation.as_json(include: { organization: {}, role: {}, inviter: { only: inviter_attributes } })
       }
     end
 
@@ -202,6 +214,15 @@ module Rhino
 
     private
 
+    # The policy decides by organization, so it needs a record that has one.
+    def organization_invitation
+      OrganizationInvitation.new(organization_id: current_organization.id)
+    end
+
+    def inviter_attributes
+      INVITER_ATTRIBUTES & "User".safe_constantize.column_names
+    end
+
     def authenticate_user!
       unless current_user
         render json: { message: "Unauthenticated." }, status: :unauthorized
@@ -231,19 +252,25 @@ module Rhino
       @organization = request.env["rhino.organization"]
       return if @organization
 
-      org_identifier = params[:organization]
-      return unless org_identifier.present?
-
       org_class = "Organization".safe_constantize
-      return unless org_class
-
       column = Rhino.config.multi_tenant[:organization_identifier_column] || "id"
-      @organization = org_class.find_by(column => org_identifier)
+      organization = org_class&.find_by(column => params[:organization]) if params[:organization].present?
 
-      if @organization
-        request.env["rhino.organization"] = @organization
-        RequestStore.store[:rhino_organization] = @organization if defined?(RequestStore)
+      # The same answer whether it does not exist or the user is not in it, as
+      # on the resource endpoints.
+      unless organization && belongs_to_organization?(organization)
+        return render json: { message: "Organization not found" }, status: :not_found
       end
+
+      @organization = organization
+      request.env["rhino.organization"] = organization
+      RequestStore.store[:rhino_organization] = organization if defined?(RequestStore)
+    end
+
+    def belongs_to_organization?(organization)
+      return true unless current_user.respond_to?(:user_roles)
+
+      current_user.user_roles.exists?(organization_id: organization.id)
     end
 
     def current_organization

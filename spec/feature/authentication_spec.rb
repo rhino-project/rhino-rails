@@ -4,20 +4,6 @@ require "spec_helper"
 require "rhino/controllers/auth_controller"
 require "ostruct"
 
-# Fix callback ordering: generate_token runs before_create (after validation),
-# but validates :token, presence: true fails without it.
-unless Rhino::OrganizationInvitation.instance_methods.include?(:ensure_token_for_auth_test)
-  Rhino::OrganizationInvitation.class_eval do
-    before_validation :ensure_token_for_auth_test, on: :create
-
-    private
-
-    def ensure_token_for_auth_test
-      self.token ||= SecureRandom.hex(32)
-    end
-  end
-end
-
 RSpec.describe "Authentication" do
   # ------------------------------------------------------------------
   # Helpers

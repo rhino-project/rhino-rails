@@ -49,12 +49,13 @@ namespace :rhino do
 end
 
 namespace :invitation do
-  desc "Generate an invitation link for testing"
-  task :link, [:email, :organization] => :environment do |_t, args|
+  desc "Print an invitation link for testing. With a role, creates the invitation if there is none"
+  task :link, [:email, :organization, :role] => :environment do |_t, args|
     require "rhino/commands/invitation_link_command"
     cmd = Rhino::Commands::InvitationLinkCommand.new
     cmd.email = args[:email]
     cmd.organization_identifier = args[:organization]
+    cmd.options = { role: args[:role], create: args[:role].present? }
     cmd.perform
   end
 end

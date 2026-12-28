@@ -4,18 +4,6 @@ require "spec_helper"
 require "rhino/controllers/invitations_controller"
 require "ostruct"
 
-unless Rhino::OrganizationInvitation.instance_methods.include?(:ensure_token_for_inv_group_test)
-  Rhino::OrganizationInvitation.class_eval do
-    before_validation :ensure_token_for_inv_group_test, on: :create
-
-    private
-
-    def ensure_token_for_inv_group_test
-      self.token ||= SecureRandom.hex(32)
-    end
-  end
-end
-
 RSpec.describe "Invitations carry the group" do
   def call_create(params:, headers:, organization:)
     controller = Rhino::InvitationsController.new

@@ -97,7 +97,7 @@ RSpec.describe Rhino::Commands::InstallCommand do
   # ------------------------------------------------------------------
 
   describe "#create_multi_tenant_migrations" do
-    it "creates 5 migration files" do
+    it "creates one migration for each table" do
       command.send(:create_multi_tenant_migrations)
 
       user_files = Dir.glob(File.join(tmp_dir, "db/migrate/*_create_users.rb"))
@@ -145,8 +145,18 @@ RSpec.describe Rhino::Commands::InstallCommand do
       versions.each { |v| expect(Time.strptime("#{v} UTC", "%Y%m%d%H%M%S %Z").utc.strftime("%Y%m%d%H%M%S")).to eq(v) }
 
       expect(files.map { |f| f.sub(/\A\d+_/, "") }).to eq(
-        %w[create_users create_organizations create_roles create_user_roles create_org_role_permissions create_audit_logs]
+        %w[create_users create_organizations create_roles create_user_roles create_org_role_permissions create_organization_invitations create_audit_logs]
       )
+    end
+
+    it "creates the invitations table with every column the invitation model writes" do
+      command.send(:create_multi_tenant_migrations)
+
+      content = File.read(Dir.glob(File.join(tmp_dir, "db/migrate/*_create_organization_invitations.rb")).first)
+      columns = ActiveRecord::Base.connection.columns(:organization_invitations).map(&:name)
+      (columns - %w[id created_at updated_at organization_id role_id]).each { |column| expect(content).to include(":#{column}") }
+      expect(content).to include("t.references :organization", "t.references :role", "t.timestamps")
+      expect(content).to include("add_index :organization_invitations, :token, unique: true")
     end
 
     it "gives users the columns the auth endpoints read and write" do

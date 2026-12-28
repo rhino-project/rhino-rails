@@ -638,8 +638,8 @@ Tests for `Rhino::Commands::InvitationLinkCommand` — organization lookup, invi
 | Test | What it verifies |
 |------|-----------------|
 | `returns error when organization not found` | Non-existent org slug -> error message |
-| `returns error and suggests --create` | No pending invitation -> suggests `--create` flag |
-| `returns error requiring role` | Creating without `--role` -> error |
+| `returns error and shows how to create one` | No pending invitation -> shows the command with a role |
+| `returns error requiring role` | Creating without a role -> error |
 | `returns error when role not found` | Non-existent role -> error |
 | `creates invitation with --create` | New invitation created and link displayed |
 | `looks up role by ID when numeric` | Numeric role string resolved by ID |

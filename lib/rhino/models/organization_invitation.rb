@@ -13,8 +13,9 @@ module Rhino
     validates :email, presence: true
     validates :token, presence: true, uniqueness: true
 
-    before_create :generate_token
-    before_create :set_expiration
+    # Before validation, because the token is required.
+    before_validation :generate_token, on: :create
+    before_validation :set_expiration, on: :create
 
     scope :pending, -> { where(status: "pending").where("expires_at > ?", Time.current) }
     scope :expired, -> { where(status: "pending").where("expires_at <= ?", Time.current) }

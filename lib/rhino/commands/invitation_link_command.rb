@@ -6,7 +6,8 @@ module Rhino
   module Commands
     # Generate an invitation link for testing — mirrors Laravel `php artisan invitation:link` exactly.
     #
-    # Usage: rails invitation:link EMAIL ORG [--role=ROLE] [--create]
+    # Usage: rails "invitation:link[EMAIL,ORG]"        an existing invitation
+    #        rails "invitation:link[EMAIL,ORG,ROLE]"   creates one if there is none
     class InvitationLinkCommand < BaseCommand
       attr_accessor :email, :organization_identifier, :options
 
@@ -42,13 +43,13 @@ module Rhino
 
         if !invitation && !should_create
           say "No pending invitation found for '#{email}' in organization '#{organization.name}'.", :red
-          say "Use --create flag to create a new invitation."
+          say "To create one, add a role: rails \"invitation:link[#{email},#{organization_identifier},ROLE]\""
           return
         end
 
         if !invitation && should_create
           unless role_identifier
-            say "Role is required when creating a new invitation. Use --role option.", :red
+            say "Role is required when creating a new invitation.", :red
             return
           end
 

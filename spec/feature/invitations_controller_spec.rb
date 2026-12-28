@@ -4,19 +4,6 @@ require "spec_helper"
 require "rhino/controllers/invitations_controller"
 require "ostruct"
 
-# Ensure token is generated before validation for tests
-unless Rhino::OrganizationInvitation.instance_methods.include?(:ensure_token_for_inv_ctrl_test)
-  Rhino::OrganizationInvitation.class_eval do
-    before_validation :ensure_token_for_inv_ctrl_test, on: :create
-
-    private
-
-    def ensure_token_for_inv_ctrl_test
-      self.token ||= SecureRandom.hex(32)
-    end
-  end
-end
-
 RSpec.describe Rhino::InvitationsController do
   # ------------------------------------------------------------------
   # Helpers
@@ -104,6 +91,83 @@ RSpec.describe Rhino::InvitationsController do
       role: role,
       invited_by: inviter.id
     }.merge(attrs))
+  end
+
+  # ==================================================================
+  # Authorization, with the real policy
+  # ==================================================================
+
+  describe "authorization" do
+    let(:org) { create_organization }
+    let(:role) { create_role }
+    let(:member) { create_user_in_org(org, role) }
+    let(:outsider) { create_user_in_org(create_organization, role) }
+
+    def call_as(user, action, org, params = {})
+      call_action(action, params: params.merge(organization: org.id), headers: auth_headers(user))
+    end
+
+    it "lets a member list, create, resend and cancel" do
+      expect(call_as(member, :index, org).status).to eq(200)
+
+      created = call_as(member, :create, org, email: "new@example.com", role_id: role.id)
+      expect(created.status).to eq(201)
+      expect(created.body["token"].length).to eq(64)
+
+      expect(call_as(member, :resend, org, id: created.body["id"]).status).to eq(200)
+      expect(call_as(member, :cancel, org, id: created.body["id"]).status).to eq(200)
+    end
+
+    it "answers 404 to a user of another organization, and changes nothing" do
+      invitation = create_invitation(org, role, member)
+
+      expect(call_as(outsider, :index, org).status).to eq(404)
+      expect(call_as(outsider, :create, org, email: "new@example.com", role_id: role.id).status).to eq(404)
+      expect(call_as(outsider, :resend, org, id: invitation.id).status).to eq(404)
+      expect(call_as(outsider, :cancel, org, id: invitation.id).status).to eq(404)
+      expect(Rhino::OrganizationInvitation.pluck(:id, :status)).to eq([[invitation.id, "pending"]])
+    end
+
+    it "answers 404 for an invitation of another organization, reached through the user's own" do
+      invitation = create_invitation(org, role, member)
+      own = outsider.user_roles.first.organization
+
+      expect { call_as(outsider, :cancel, own, id: invitation.id) }.to raise_error(ActiveRecord::RecordNotFound)
+      expect(invitation.reload.status).to eq("pending")
+    end
+
+    it "answers 404 for an organization that does not exist" do
+      response = call_action(:index, params: { organization: 0 }, headers: auth_headers(member))
+      expect(response.status).to eq(404)
+      expect(response.body["message"]).to eq("Organization not found")
+    end
+
+    it "answers 403 when the role is not in allowed_roles" do
+      Rhino.config.invitations[:allowed_roles] = ["owner"]
+      response = call_as(member, :create, org, email: "new@example.com", role_id: role.id)
+
+      expect(response.status).to eq(403)
+      expect(response.body["message"]).to eq("This action is unauthorized.")
+      expect(Rhino::OrganizationInvitation.count).to eq(0)
+    ensure
+      Rhino.config.invitations[:allowed_roles] = nil
+    end
+
+    it "answers 422 for a role that does not exist" do
+      response = call_as(member, :create, org, email: "new@example.com", role_id: 0)
+      expect(response.status).to eq(422)
+      expect(response.body["errors"]).to have_key("role_id")
+    end
+
+    it "shows only the id, name and email of the inviter" do
+      member.update!(password_digest: "secret-digest")
+      created = call_as(member, :create, org, email: "new@example.com", role_id: role.id)
+      resent = call_as(member, :resend, org, id: created.body["id"])
+
+      [created.body, resent.body["invitation"]].each do |body|
+        expect(body["inviter"]).to eq("id" => member.id, "name" => member.name, "email" => member.email)
+      end
+    end
   end
 
   # ==================================================================

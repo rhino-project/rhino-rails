@@ -118,7 +118,7 @@ module Rhino
         templates_dir = File.expand_path("../../templates/multi_tenant/migrations", __FILE__)
 
         # In dependency order: each one gets a later version than the previous.
-        %w[create_users create_organizations create_roles create_user_roles create_org_role_permissions].each do |name|
+        %w[create_users create_organizations create_roles create_user_roles create_org_role_permissions create_organization_invitations].each do |name|
           template = File.join(templates_dir, "#{name}.rb.erb")
           next unless File.exist?(template)
 
